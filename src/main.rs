@@ -14,9 +14,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use digikam2lightcraft::{
     adapter::{self, Faces, MetadataSource, Options},
-    bundle, control, import_live, inventory, io, migrate,
+    bundle, control, import_live, inventory, io, lightroom, migrate,
     model::RootMapping,
-    reconcile,
+    reconcile, relink,
     source::Source,
 };
 
@@ -120,6 +120,41 @@ enum Command {
         #[arg(long)]
         apply: bool,
         /// Write the full result to this new .json file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Stage 1: create a new LightCraft library and import a Lightroom Classic catalog (.lrcat)
+    /// or catalog backup (.zip) into it with LightCraft's own importer, in the running app.
+    ImportLightroom {
+        /// The .lrcat, or a Lightroom backup .zip.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Name of the new library (its folder name).
+        #[arg(long)]
+        name: String,
+        /// Folder the new library is created in.
+        #[arg(long)]
+        location: PathBuf,
+        /// LightCraft's control address (`lightcraft --control 7980`).
+        #[arg(long, default_value = "127.0.0.1:7980")]
+        control: String,
+    },
+    /// Stage 2: point missing photos at the same relative path under another folder (a drive
+    /// now mounted under another name), where their file is. Without --apply, only report.
+    RelinkPrefix {
+        /// The folder the library has the photos in, e.g. /Volumes/OldName/Photos.
+        #[arg(long)]
+        from: String,
+        /// Where that folder is now, e.g. /Volumes/NewName/Photos.
+        #[arg(long)]
+        to: String,
+        /// LightCraft's control address (`lightcraft --control 7980`).
+        #[arg(long, default_value = "127.0.0.1:7980")]
+        control: String,
+        /// Relink. Without it, only report.
+        #[arg(long)]
+        apply: bool,
+        /// Write the full plan to this new .json file.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -343,6 +378,56 @@ fn run() -> Result<()> {
                 )?;
             }
             value
+        }
+        Command::ImportLightroom {
+            catalog,
+            name,
+            location,
+            control,
+        } => {
+            let mut client = control::Client::new(&control, std::time::Duration::from_secs(1800));
+            lightroom::import_into_new_library(
+                &mut client,
+                &catalog,
+                &name,
+                &location,
+                &mut |step| {
+                    eprintln!("digikam2lightcraft: {step}");
+                },
+            )?
+        }
+        Command::RelinkPrefix {
+            from,
+            to,
+            control,
+            apply,
+            output,
+        } => {
+            relink::check_prefixes(&from, &to)?;
+            let mut client = control::Client::new(&control, std::time::Duration::from_secs(1800));
+            eprintln!("digikam2lightcraft: checking which originals are missing");
+            let missing = relink::missing(&mut client)?;
+            let plan = relink::plan(&missing, &from, &to, &|p| std::path::Path::new(p).is_file());
+            if let Some(path) = output {
+                io::new_report(&path, &plan, &[PathBuf::from(&to)])?;
+            }
+            let relinked = if apply {
+                relink::apply(&mut client, &plan)?
+            } else {
+                serde_json::Value::Null
+            };
+            serde_json::json!({
+                "missing": missing.len(),
+                "found": plan.found.len(),
+                "notAtNewPlace": plan.not_at_new_place.len(),
+                "notAtNewPlaceExamples": plan.not_at_new_place.iter().take(5).collect::<Vec<_>>(),
+                "elsewhere": plan.elsewhere,
+                "applied": apply,
+                "result": relinked.get("missing").map(|_| serde_json::json!({
+                    "relinked": relinked["found"].as_array().map_or(0, Vec::len),
+                    "stillMissing": relinked["missing"],
+                })),
+            })
         }
         Command::Capabilities => adapter::capabilities(),
     };
