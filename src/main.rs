@@ -14,8 +14,9 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use digikam2lightcraft::{
     adapter::{self, Faces, MetadataSource, Options},
-    bundle, inventory, io, migrate,
+    bundle, control, import_live, inventory, io, migrate,
     model::RootMapping,
+    reconcile,
     source::Source,
 };
 
@@ -76,6 +77,51 @@ enum Command {
         bundle: PathBuf,
         #[arg(long)]
         library: PathBuf,
+    },
+    /// Compare the library open in a running LightCraft with the digiKam database: which photos
+    /// digiKam no longer has, and why. Reads both; with --apply, marks the result as albums in
+    /// one album folder for review (nothing is removed, no file is touched).
+    Reconcile {
+        #[command(flatten)]
+        source: SourceArgs,
+        /// LightCraft's control address (`lightcraft --control 7980`).
+        #[arg(long, default_value = "127.0.0.1:7980")]
+        control: String,
+        /// Create the review albums. Without it, only report.
+        #[arg(long)]
+        apply: bool,
+        /// Name of the album folder the review albums go in (must not exist yet).
+        #[arg(long, default_value = "digiKam reconcile")]
+        album_folder: String,
+        /// Write the full result (every photo id per category) to this new .json file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Add the digiKam photos captured since a date that the library open in a running LightCraft
+    /// doesn't have yet, with digiKam's database metadata, through LightCraft's own commands.
+    /// Without --apply, only report what would be imported.
+    ImportNew {
+        #[command(flatten)]
+        source: SourceArgs,
+        /// Capture date to start from, YYYY-MM-DD (inclusive).
+        #[arg(long)]
+        since: String,
+        /// LightCraft's control address (`lightcraft --control 7980`).
+        #[arg(long, default_value = "127.0.0.1:7980")]
+        control: String,
+        /// Leave out a JPEG next to a raw of the same name (RAW+JPEG pairs), as Lightroom does.
+        #[arg(long)]
+        skip_raw_companions: bool,
+        /// Don't turn digiKam's groups into stacks: photos stay side by side, as LightCraft's
+        /// own import leaves a raw and its JPEG.
+        #[arg(long)]
+        no_stacks: bool,
+        /// Import. Without it, only report.
+        #[arg(long)]
+        apply: bool,
+        /// Write the full result to this new .json file.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// Describe native mappings, approximations, archived data and upgrade policy.
     Capabilities,
@@ -180,6 +226,124 @@ fn run() -> Result<()> {
             report
         }
         Command::Verify { bundle, library } => migrate::verify(&bundle, &library)?,
+        Command::Reconcile {
+            source,
+            control,
+            apply,
+            album_folder,
+            output,
+        } => {
+            let source = Source::open(&source.database, source.root)?;
+            let roots: Vec<PathBuf> = source.roots.iter().map(|r| r.path.clone()).collect();
+            let index = reconcile::DigikamIndex::new(&source.image_locations(), &roots);
+            let mut client = control::Client::new(&control, std::time::Duration::from_secs(1800));
+            let photos = reconcile::library_photos(&mut client, &roots, &mut |step| {
+                eprintln!("digikam2lightcraft: {step}");
+            })?;
+            let plan = reconcile::plan(&photos, &index);
+            let counts: serde_json::Map<String, serde_json::Value> = plan
+                .photos
+                .iter()
+                .map(|(category, ids)| (category.album_name().to_string(), ids.len().into()))
+                .collect();
+            let examples: serde_json::Map<String, serde_json::Value> = plan
+                .examples
+                .iter()
+                .filter(|(_, paths)| !paths.is_empty())
+                .map(|(category, paths)| {
+                    (category.album_name().to_string(), serde_json::json!(paths))
+                })
+                .collect();
+            if let Some(path) = output {
+                let mut protected = roots.clone();
+                protected.push(
+                    source
+                        .path
+                        .parent()
+                        .context("source database parent")?
+                        .to_path_buf(),
+                );
+                io::new_report(
+                    &path,
+                    &serde_json::json!({"photos": photos, "plan": plan}),
+                    &protected,
+                )?;
+            }
+            let albums = if apply {
+                let made = reconcile::apply(&mut client, &plan, &album_folder)?;
+                serde_json::json!(
+                    made.iter()
+                        .map(|(category, id)| (
+                            category.album_name().to_string(),
+                            serde_json::json!(id)
+                        ))
+                        .collect::<serde_json::Map<_, _>>()
+                )
+            } else {
+                serde_json::Value::Null
+            };
+            serde_json::json!({
+                "libraryPhotos": photos.len(),
+                "digikamActive": index.active_count(),
+                "counts": counts,
+                "examples": examples,
+                "applied": apply,
+                "albums": albums,
+            })
+        }
+        Command::ImportNew {
+            source,
+            since,
+            control,
+            skip_raw_companions,
+            no_stacks,
+            apply,
+            output,
+        } => {
+            ensure!(
+                since.len() == 10
+                    && since.as_bytes().get(4) == Some(&b'-')
+                    && since.as_bytes().get(7) == Some(&b'-'),
+                "--since expects YYYY-MM-DD"
+            );
+            let source = Source::open(&source.database, source.root)?;
+            let options = Options {
+                faces: Faces::None,
+                metadata_source: MetadataSource::Database,
+                roots: source.roots.clone(),
+            };
+            let (candidates, skipped) =
+                import_live::candidates(&source, &since, &options, skip_raw_companions)?;
+            let mut client = control::Client::new(&control, std::time::Duration::from_secs(1800));
+            let report = import_live::run(
+                &mut client,
+                &candidates,
+                skipped.len(),
+                !no_stacks,
+                apply,
+                &mut |step| {
+                    eprintln!("digikam2lightcraft: {step}");
+                },
+            )?;
+            let value = serde_json::to_value(&report)?;
+            if let Some(path) = output {
+                let mut protected: Vec<PathBuf> =
+                    source.roots.iter().map(|r| r.path.clone()).collect();
+                protected.push(
+                    source
+                        .path
+                        .parent()
+                        .context("source database parent")?
+                        .to_path_buf(),
+                );
+                io::new_report(
+                    &path,
+                    &serde_json::json!({"report": value, "rawCompanionsSkipped": skipped}),
+                    &protected,
+                )?;
+            }
+            value
+        }
         Command::Capabilities => adapter::capabilities(),
     };
     let stdout = std::io::stdout();
