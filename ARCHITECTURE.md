@@ -10,6 +10,8 @@
 
 The LightCraft dependency is pinned by revision and `Cargo.lock`. Writes use public `Session`, `Op` and journal APIs: no handcrafted native snapshot, checksum, or log format. A library is opened without demo seeding or pixel probing; actual rendering belongs to LightCraft. The SQLite reader is the only vendored code and its origin/licence are recorded.
 
+6. `control.rs`, `reconcile.rs`, `relink.rs`, `import_live.rs` and `lightroom.rs` work with the library open in a running LightCraft through its control channel (JSON lines on a local TCP port). They read and write only through the app's registered commands, so they follow the catalog format of the app that runs them and every change is an undo step there. They keep no destination state: each run compares again (by path) and skips what is already done. `import_live.rs` reuses `adapter::map` for digiKam's values and turns them into commands (`photo.rate`, `photo.flag`, `photo.label`, `photo.setMeta`, `photo.setGps`, `stack.group`), grouping photos that share a value.
+
 ## Bundle version 1
 
 A completed bundle has:
