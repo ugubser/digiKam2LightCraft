@@ -711,3 +711,28 @@ fn camera_make_and_flash_fired_map_to_native_fields() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn image_locations_cover_every_status_and_removed_images_have_no_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    fixture(temp.path())?;
+    let source = source(temp.path())?;
+    let locations = source.image_locations();
+    assert_eq!(locations.len(), source.images.len());
+    let removed = locations
+        .iter()
+        .find(|l| l.status == 4)
+        .context("fixture has a removed image")?;
+    // digiKam clears a removed image's album, so its old place is unknown
+    assert_eq!(removed.path, None);
+    let root = temp.path().join("photos").canonicalize()?;
+    for active in locations.iter().filter(|l| l.status == 1) {
+        let path = active.path.as_ref().context("active image has a path")?;
+        assert!(
+            path.starts_with(&root),
+            "{} is under the mapped root",
+            path.display()
+        );
+    }
+    Ok(())
+}

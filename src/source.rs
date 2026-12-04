@@ -316,6 +316,40 @@ impl Source {
             .filter_map(|(i, r)| (integer(Some(r), "status") == Some(1)).then_some(i))
             .collect()
     }
+    /// Every image row, whatever its status, with the file path it names under the mapped
+    /// roots. Paths are joined lexically (the disk is not touched): a removed image's file is
+    /// usually gone. `path` is `None` for an image whose album, root mapping or name is unusable.
+    pub fn image_locations(&self) -> Vec<ImageLocation> {
+        self.images
+            .iter()
+            .filter_map(|image| {
+                let id = integer(Some(image), "id")?;
+                let status = integer(Some(image), "status").unwrap_or_default();
+                let name = text(Some(image), "name");
+                let path = integer(Some(image), "album")
+                    .and_then(|album| self.albums.get(&album))
+                    .and_then(|album| {
+                        let root_id = integer(Some(album), "albumRoot")?;
+                        let root = self.roots.iter().find(|r| r.id == root_id)?;
+                        lexical_join(&root.path, &text(Some(album), "relativePath"), &name)
+                    });
+                let captured = self
+                    .indexed
+                    .get("ImageInformation")
+                    .and_then(|m| m.get(&id))
+                    .and_then(|rows| rows.first())
+                    .map(|row| text(Some(row), "creationDate"))
+                    .filter(|date| !date.is_empty());
+                Some(ImageLocation {
+                    id,
+                    status,
+                    path,
+                    captured,
+                })
+            })
+            .collect()
+    }
+
     pub fn record(&self, index: usize, sidecars: bool) -> Result<Record> {
         let image = self.images.get(index).context("image index out of range")?;
         let id = integer(Some(image), "id").context("image has no id")?;
@@ -455,4 +489,33 @@ fn ensure_no_wal(path: &Path) -> Result<()> {
         Err(e) => return Err(e).context("cannot inspect source WAL"),
     }
     Ok(())
+}
+
+/// An image row of the digiKam database and where its file is (or was).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageLocation {
+    pub id: i64,
+    /// digiKam's `Images.status`: 1 visible, 2 hidden, 3 trashed, 4 obsolete (removed).
+    pub status: i64,
+    pub path: Option<PathBuf>,
+    /// `ImageInformation.creationDate` as stored (`YYYY-MM-DDTHH:MM:SS…`).
+    pub captured: Option<String>,
+}
+
+/// `root/relative/name` without touching the disk; `None` for a relative path that leaves the
+/// root (`..`, absolute pieces) or a name that is not one path component.
+fn lexical_join(root: &Path, relative: &str, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return None;
+    }
+    let rel = relative.trim_start_matches('/');
+    for c in Path::new(rel).components() {
+        if !matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        ) {
+            return None;
+        }
+    }
+    Some(root.join(rel).join(name))
 }

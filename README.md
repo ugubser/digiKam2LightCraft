@@ -2,7 +2,7 @@
 
 A standalone, pure-Rust migration tool for moving a digiKam library into LightCraft. It references originals in place, preserves source metadata for future adapters, and protects subsequent LightCraft edits when an import is replayed.
 
-Version 0.1 supports digiKam's core SQLite catalog, validated against schema 17, and LightCraft catalog format 12. LightCraft's APIs are pinned to commit `e9c29e2c5c5dd1f86cc98677b5dc389f6612fcac` (`main` after v0.20.0). LightCraft upgrades a library to its own catalog format when it opens it and refuses a newer format, so the importer's pin must not be older than the LightCraft build you open the library with: otherwise a replay is refused once LightCraft has opened the library. No LightCraft source checkout or digiKam installation is required to build. Rendering uses the installed LightCraft application; this tool does not decode every original during migration.
+Version 0.1 supports digiKam's core SQLite catalog, validated against schema 17, and LightCraft catalog format 12 for the `import` workflow below (the control-channel commands of [README.lightroom-import.md](README.lightroom-import.md) don't depend on the catalog format). LightCraft's APIs are pinned to commit `e9c29e2c5c5dd1f86cc98677b5dc389f6612fcac` (`main` after v0.20.0). LightCraft upgrades a library to its own catalog format when it opens it and refuses a newer format, so the importer's pin must not be older than the LightCraft build you open the library with: otherwise a replay is refused once LightCraft has opened the library. No LightCraft source checkout or digiKam installation is required to build. Rendering uses the installed LightCraft application; this tool does not decode every original during migration.
 
 ## Build
 
@@ -63,6 +63,10 @@ For a bundle moved to another machine, override its original locations at import
 ```
 
 The paths change; the original archived XMP bytes do not. Original photo files must be backed up/transferred separately. The migration bundle contains metadata, not the image/video bytes.
+
+## Lightroom catalog + digiKam into one library
+
+If your earlier years are in a Lightroom Classic catalog and the later ones in digiKam, four commands build one library in the running LightCraft app through its control channel: `import-lightroom` (LightCraft's own catalog import into a new library), `relink-prefix` (a drive mounted under another name), `reconcile` (mark the photos digiKam no longer has, for review) and `import-new` (the digiKam photos captured since a date, with digiKam's metadata). `scripts/lightroom-digikam-migration.sh` runs them in order with a dry run before each change. They work with whatever catalog format the app writes, unlike `import` below. See [README.lightroom-import.md](README.lightroom-import.md).
 
 ## Mappings and current limitations
 
